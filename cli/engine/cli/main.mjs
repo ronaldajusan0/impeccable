@@ -127,6 +127,49 @@ async function handleStdin(optionsFor = () => ({})) {
 // CLI
 // ---------------------------------------------------------------------------
 
+// Parses repeatable `--local-storage KEY=VALUE` flags into an array of
+// localStorage passes, mutating `args` to strip them out. Multiple values for
+// the same key (e.g. --local-storage theme=dark --local-storage theme=light)
+// fan out into separate passes so each mode gets its own full scan; different
+// keys combine into the same pass (cartesian product across keys). Returns
+// [] when the flag was not used, so callers can fall back to a single
+// no-injection scan.
+function parseLocalStorageFlags(args) {
+  const perKey = new Map();
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] !== '--local-storage' && !args[i].startsWith('--local-storage=')) continue;
+    const inline = args[i].startsWith('--local-storage=');
+    const value = inline ? args[i].slice('--local-storage='.length) : args[i + 1];
+    const eq = (value || '').indexOf('=');
+    if (!value || value.startsWith('--') || eq < 1) {
+      process.stderr.write(
+        'Error: --local-storage requires a KEY=VALUE pair, e.g. --local-storage theme=dark\n',
+      );
+      process.exit(1);
+    }
+    const key = value.slice(0, eq);
+    const val = value.slice(eq + 1);
+    if (!perKey.has(key)) perKey.set(key, []);
+    perKey.get(key).push(val);
+    args.splice(i, inline ? 1 : 2);
+    i -= 1;
+  }
+  if (perKey.size === 0) return [];
+  let passes = [{}];
+  for (const [key, values] of perKey) {
+    const next = [];
+    for (const combo of passes) {
+      for (const val of values) next.push({ ...combo, [key]: val });
+    }
+    passes = next;
+  }
+  return passes;
+}
+
+function labelForLocalStoragePass(pass) {
+  return Object.entries(pass).map(([k, v]) => `${k}=${v}`).join(',');
+}
+
 async function confirm(question) {
   const rl = (await import('node:readline')).default.createInterface({
     input: process.stdin, output: process.stderr,
@@ -151,6 +194,13 @@ Options:
                       (type, layout). Comma-separated.
   --viewport <WxH>    Browser viewport for URL scans (default 1280x800),
                       e.g. --viewport 390x844 for a mobile-width pass
+  --local-storage <KEY=VALUE>
+                      URL scans only. Sets a localStorage key/value before
+                      first paint (page.evaluateOnNewDocument), e.g.
+                      --local-storage theme=dark. Repeatable; repeating the
+                      same key runs a separate full scan pass per value
+                      (e.g. --local-storage theme=dark --local-storage
+                      theme=light scans both modes)
   --no-config         Do not apply project config, detector ignores, inline
                       ignore comments, or DESIGN.md
   --no-inline-ignores Do not honor in-file impeccable-disable* ignore comments
@@ -187,7 +237,9 @@ Examples:
   impeccable detect index.html
   impeccable detect https://example.com
   impeccable detect --json .
-  impeccable detect --no-config src/`);
+  impeccable detect --no-config src/
+  impeccable detect --local-storage theme=dark https://app.test
+  impeccable detect --local-storage theme=dark --local-storage theme=light https://app.test`);
 }
 
 async function detectCli() {
@@ -253,6 +305,7 @@ async function detectCli() {
     args.splice(i, inline ? 1 : 2);
     i -= 1;
   }
+  const localStoragePasses = parseLocalStorageFlags(args);
   const unknownScopes = scopes.filter(s => !RULE_SCOPES.has(s));
   if (unknownScopes.length > 0) {
     process.stderr.write(
@@ -294,7 +347,12 @@ async function detectCli() {
     // instead of the bare path (which stays on the static engine).
     const urlRe = /^(?:https?|file):\/\//i;
     const urlTargetCount = paths.filter(target => urlRe.test(target)).length;
-    const browserDetector = urlTargetCount > 1 ? await createBrowserDetector() : null;
+    // Local-storage passes re-scan the same URL multiple times, so they need
+    // a shared browser too — otherwise each pass launches and tears down its
+    // own Chrome instance.
+    const browserDetector = (urlTargetCount > 1 || localStoragePasses.length > 1)
+      ? await createBrowserDetector()
+      : null;
 
     try {
       for (const target of paths) {
@@ -306,11 +364,24 @@ async function detectCli() {
           const urlOptions = /^file:/i.test(target)
             ? scanOptionsFor(fileUrlToLocalPath(target))
             : baseScanOptions;
+          const passes = localStoragePasses.length > 0 ? localStoragePasses : [null];
           try {
             const scanner = browserDetector
-              ? (url) => browserDetector.detectUrl(url, urlOptions)
-              : (url) => detectUrl(url, urlOptions);
-            allFindings.push(...await scanner(target));
+              ? (url, opts) => browserDetector.detectUrl(url, opts)
+              : (url, opts) => detectUrl(url, opts);
+            for (const pass of passes) {
+              const passOptions = pass
+                ? {
+                    ...urlOptions,
+                    localStorage: pass,
+                    // Only disambiguate the reported target when more than one
+                    // pass ran; a single --local-storage value keeps plain
+                    // filenames in output, matching every other scan.
+                    ...(passes.length > 1 ? { reportTarget: `${target} [${labelForLocalStoragePass(pass)}]` } : {}),
+                  }
+                : urlOptions;
+              allFindings.push(...await scanner(target, passOptions));
+            }
           } catch (e) { process.stderr.write(`Error: ${e.message}\n`); }
           continue;
         }
@@ -435,4 +506,4 @@ async function detectCli() {
   process.exit(0);
 }
 
-export { formatFindings, handleStdin, confirm, printUsage, detectCli };
+export { formatFindings, handleStdin, confirm, printUsage, detectCli, parseLocalStorageFlags };

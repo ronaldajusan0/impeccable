@@ -168,6 +168,11 @@ async function detectUrl(url, options = {}) {
   const settleMs = Number.isFinite(options?.settleMs) ? options.settleMs : 0;
   const viewport = options?.viewport || { width: 1280, height: 800 };
   const externalBrowser = options?.browser || null;
+  // Label findings under a distinct target when the caller is running this
+  // URL through multiple localStorage passes (e.g. theme=light, theme=dark);
+  // navigation always uses the real `url`.
+  const reportTarget = options?.reportTarget || url;
+  const localStorageEntries = options?.localStorage ? Object.entries(options.localStorage) : [];
   let puppeteer;
   if (!externalBrowser) {
     try {
@@ -238,6 +243,22 @@ async function detectUrl(url, options = {}) {
       ruleId: 'set-viewport',
       target: url,
     }, () => page.setViewport(viewport));
+    if (localStorageEntries.length > 0) {
+      // evaluateOnNewDocument runs before any of the page's own scripts, for
+      // every document the frame navigates to (including the initial
+      // about:blank) — so the values land in the real origin's localStorage
+      // ahead of any FOUC theme script that reads it on first paint.
+      await profileStepAsync(profile, {
+        engine: 'browser',
+        phase: 'load',
+        ruleId: 'inject-local-storage',
+        target: url,
+      }, () => page.evaluateOnNewDocument((entries) => {
+        for (const [key, value] of entries) {
+          try { window.localStorage.setItem(key, value); } catch { /* origin can't be written to (e.g. about:blank) */ }
+        }
+      }, localStorageEntries));
+    }
     await profileStepAsync(profile, {
       engine: 'browser',
       phase: 'load',
@@ -327,7 +348,7 @@ async function detectUrl(url, options = {}) {
     }
   }
   return results.map(f => {
-    const item = finding(f.id, url, f.snippet);
+    const item = finding(f.id, reportTarget, f.snippet);
     if (f.ignoreValue) item.ignoreValue = f.ignoreValue;
     // Per-finding severity promotion (e.g. hero-region pulsing dot)
     // overrides the registry default carried by finding().
